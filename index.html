@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Creature</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: transparent; overflow: hidden; width: 100vw; height: 100vh; }
+    canvas { display: block; }
+    #webcam { display: none; }
+    #hint {
+      position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+      color: rgba(255,255,255,0.25); font: 12px/1.6 sans-serif; text-align: center;
+      pointer-events: none; transition: opacity 1s;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="webcam" autoplay muted playsinline></video>
+<div id="hint">right-click creature to quit</div>
+<script>
+// ─── Canvas setup ────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// Fade hint
+setTimeout(() => document.getElementById('hint').style.opacity = '0', 4000);
+
+// ─── Cursor tracking ──────────────────────────────────────────────────────────
+let mouseX = -9999;
+let mouseY = -9999;
+const mouseHistory = [];
+
+document.addEventListener('mousemove', e => {
+  mouseX = e.clientX;
+  mouseY = e.clientY;
+  mouseHistory.push({ x: mouseX, y: mouseY, t: performance.now() });
+  if (mouseHistory.length > 12) mouseHistory.shift();
+});
+
+function getCursorSpeed() {
+  if (mouseHistory.length < 2) return 0;
+  const a = mouseHistory[0], b = mouseHistory[mouseHistory.length - 1];
+  const dt = (b.t - a.t) / 1000;
+  if (dt < 0.001) return 0;
+  return Math.hypot(b.x - a.x, b.y - a.y) / dt;
+}
+
+// ─── Creature state ────────────────────────────────────────────────────────────
+const R = 32; // base radius
+
+let cx = canvas.width  / 2;
+let cy = canvas.height / 2;
+let vx = 0, vy = 0;
+
+// Three states: WANDER (default), NOTICE (cursor nearby + moving), SCARED (touched)
+const STATE = { WANDER: 'wander', NOTICE: 'notice', SCARED: 'scared' };
+let state     = STATE.WANDER;
+let stateTime = 0;
+let mouseIdleTime = 0; // how long cursor has been still
+
+// squash & stretch
+let sqX = 1, sqY = 1;
+let sqXt = 1, sqYt = 1;
+
+function clamp() {
+  cx = Math.max(R + 4, Math.min(canvas.width  - R - 4, cx));
+  cy = Math.max(R + 4, Math.min(canvas.height - R - 4, cy));
+}
+
+function go(newState) {
+  if (state === newState) return;
+  state = newState; stateTime = 0;
+}
+
+// ─── Wandering gaze target (eyes look here when not noticing cursor) ──────────
+let gazeX = canvas.width / 2, gazeY = canvas.height / 2;
+let gazeTargX = gazeX, gazeTargY = gazeY;
+let gazeCountdown = 2;
+
+function updateGaze(dt) {
+  gazeCountdown -= dt;
+  if (gazeCountdown <= 0) {
+    gazeCountdown = 2.5 + Math.random() * 4;
+    gazeTargX = canvas.width  * (0.1 + Math.random() * 0.8);
+    gazeTargY = canvas.height * (0.1 + Math.random() * 0.8);
+  }
+  gazeX += (gazeTargX - gazeX) * 0.015;
+  gazeY += (gazeTargY - gazeY) * 0.015;
+}
+
+// ─── Wander target (creature drifts toward slowly shifting points) ─────────────
+let wandTargX = canvas.width / 2, wandTargY = canvas.height / 2;
+let wandCountdown = 3;
+
+function updateWanderTarget(dt) {
+  wandCountdown -= dt;
+  if (wandCountdown <= 0) {
+    wandCountdown = 4 + Math.random() * 6;
+    const pad = 120;
+    wandTargX = pad + Math.random() * (canvas.width  - pad * 2);
+    wandTargY = pad + Math.random() * (canvas.height - pad * 2);
+  }
+}
+
+// ─── State update ─────────────────────────────────────────────────────────────
+let excTimer = 0;
+
+function updateState(dt) {
+  stateTime += dt;
+  excTimer = Math.max(0, excTimer - dt);
+
+  const dMouse = Math.hypot(mouseX - cx, mouseY - cy);
+  const cursorMoved = mouseHistory.length > 1 &&
+    Math.hypot(mouseHistory[mouseHistory.length - 1].x - mouseHistory[0].x,
+               mouseHistory[mouseHistory.length - 1].y - mouseHistory[0].y) > 3;
+
+  if (cursorMoved) mouseIdleTime = 0;
+  else             mouseIdleTime += dt;
+
+  // Squash/stretch easing
+  sqX += (sqXt - sqX) * 0.12;
+  sqY += (sqYt - sqY) * 0.12;
+
+  switch (state) {
+
+    case STATE.WANDER: {
+      // drift lazily toward a slowly shifting target
+      const dx = wandTargX - cx, dy = wandTargY - cy;
+      const d  = Math.hypot(dx, dy) + 0.001;
+      vx += (dx / d * 0.5 - vx) * 0.03;
+      vy += (dy / d * 0.5 - vy) * 0.03;
+      cx += vx; cy += vy; clamp();
+
+      // cursor nearby AND moving recently → pay attention
+      if (dMouse < 240 && mouseIdleTime < 10) go(STATE.NOTICE);
+      break;
+    }
+
+    case STATE.NOTICE: {
+      // gently drift toward cursor, maintain a gap
+      if (dMouse > 100) {
+        const ang = Math.atan2(mouseY - cy, mouseX - cx);
+        vx += (Math.cos(ang) * 1.2 - vx) * 0.06;
+        vy += (Math.sin(ang) * 1.2 - vy) * 0.06;
+      } else {
+        vx *= 0.9; vy *= 0.9;
+      }
+      cx += vx; cy += vy; clamp();
+
+      if (dMouse < 50) {
+        // touched — kick away from cursor
+        const ang = Math.atan2(cy - mouseY, cx - mouseX);
+        vx = Math.cos(ang) * 12;
+        vy = Math.sin(ang) * 12;
+        go(STATE.SCARED);
+        sqXt = 0.6; sqYt = 1.5;
+      } else if (dMouse > 400 || mouseIdleTime > 10) {
+        // cursor left or stopped moving — lose interest
+        go(STATE.WANDER);
+      }
+      break;
+    }
+
+    case STATE.SCARED: {
+      vx *= 0.87; vy *= 0.87;
+      cx += vx; cy += vy; clamp();
+      sqXt = 1; sqYt = 1;
+
+      const spd = Math.hypot(vx, vy);
+      if (spd < 0.4 && stateTime > 0.8) go(STATE.WANDER);
+      break;
+    }
+  }
+}
+
+// ─── Blob shape ───────────────────────────────────────────────────────────────
+const N = 9;
+const blobPhases = Array.from({ length: N }, () => Math.random() * Math.PI * 2);
+const blobFreqs  = Array.from({ length: N }, () => 0.7 + Math.random() * 0.6);
+const blobAmps   = Array.from({ length: N }, () => 1.5 + Math.random() * 2.5);
+
+function getBlobPts(t) {
+  return Array.from({ length: N }, (_, i) => {
+    const angle  = (i / N) * Math.PI * 2;
+    const wobble = blobAmps[i] * Math.sin(t * blobFreqs[i] + blobPhases[i]);
+    const r      = R + wobble;
+    return {
+      x: cx + Math.cos(angle) * r * sqX,
+      y: cy + Math.sin(angle) * r * sqY,
+    };
+  });
+}
+
+function drawBlob(pts, fill, glow) {
+  ctx.save();
+  ctx.shadowBlur  = 28;
+  ctx.shadowColor = glow;
+  ctx.fillStyle   = fill;
+  ctx.beginPath();
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const p0 = pts[(i - 1 + n) % n];
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % n];
+    const p3 = pts[(i + 2) % n];
+    // Catmull-Rom → cubic bezier
+    const cp1x = p1.x + (p2.x - p0.x) / 6;
+    const cp1y = p1.y + (p2.y - p0.y) / 6;
+    const cp2x = p2.x - (p3.x - p1.x) / 6;
+    const cp2y = p2.y - (p3.y - p1.y) / 6;
+    if (i === 0) ctx.moveTo(p1.x, p1.y);
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+// ─── Eyes ─────────────────────────────────────────────────────────────────────
+let blinkTimer  = 0;
+let blinkLen    = 0.14;
+let isBlinking  = false;
+let nextBlink   = 2 + Math.random() * 3;
+
+function updateBlink(dt) {
+  blinkTimer += dt;
+  if (!isBlinking && blinkTimer > nextBlink) {
+    isBlinking = true; blinkLen = 0.12 + Math.random() * 0.08; blinkTimer = 0;
+    nextBlink  = 1.8 + Math.random() * 3.5;
+  }
+  if (isBlinking && blinkTimer > blinkLen) {
+    isBlinking = false; blinkTimer = 0;
+  }
+}
+
+function drawEyes() {
+  const spread   = R * 0.38;
+  const eyeY     = cy - R * 0.08;
+  const er       = R * 0.21; // eye radius
+  const pr       = er * 0.52; // pupil radius
+  // wander → look at gaze target; notice/scared → look at cursor
+  const lookX = (state === STATE.NOTICE || state === STATE.SCARED) ? mouseX : gazeX;
+  const lookY = (state === STATE.NOTICE || state === STATE.SCARED) ? mouseY : gazeY;
+  const angToCursor = Math.atan2(lookY - cy, lookX - cx);
+  const pupilOff = er * 0.28;
+
+  let openAmt = 1;
+  if (isBlinking) {
+    const prog = blinkTimer / blinkLen;
+    openAmt = prog < 0.5 ? 1 - prog * 2 : (prog - 0.5) * 2;
+  }
+
+  [cx - spread, cx + spread].forEach(ex => {
+    // white
+    ctx.save();
+    ctx.fillStyle = '#f5f0ff';
+    ctx.beginPath();
+    ctx.ellipse(ex, eyeY, er, er * Math.max(openAmt, 0.04), 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (openAmt > 0.08) {
+      // pupil
+      const px = ex + Math.cos(angToCursor) * pupilOff;
+      const py = eyeY + Math.sin(angToCursor) * pupilOff;
+      ctx.fillStyle = '#14082a';
+      ctx.beginPath();
+      ctx.ellipse(px, py, pr, pr * openAmt, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // shine
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.beginPath();
+      ctx.arc(px - pr * 0.32, py - pr * 0.32, pr * 0.24, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  });
+}
+
+// ─── ZZZ bubbles ──────────────────────────────────────────────────────────────
+const zzzList  = [];
+let zzzSpawn   = 0;
+const ZZZ_CHARS = ['z', 'z', 'Z'];
+
+function updateZzz(dt) {
+  zzzSpawn -= dt;
+  if (false && zzzSpawn <= 0) { // sleeping removed
+    zzzSpawn = 1.1 + Math.random() * 0.4;
+    zzzList.push({
+      x: cx + R * 0.75, y: cy - R * 0.75,
+      life: 0, maxLife: 2.2 + Math.random() * 0.6,
+      ch: ZZZ_CHARS[Math.floor(Math.random() * ZZZ_CHARS.length)],
+      size: 10 + Math.random() * 8,
+    });
+  }
+  for (let i = zzzList.length - 1; i >= 0; i--) {
+    const z = zzzList[i];
+    z.life += dt;
+    z.y    -= dt * 22;
+    z.x    += dt * 8;
+    if (z.life > z.maxLife) zzzList.splice(i, 1);
+  }
+}
+
+function drawZzz() {
+  zzzList.forEach(z => {
+    const alpha = Math.sin((z.life / z.maxLife) * Math.PI) * 0.75;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle   = '#c0a8f0';
+    ctx.font        = `bold ${z.size}px sans-serif`;
+    ctx.fillText(z.ch, z.x, z.y);
+    ctx.restore();
+  });
+}
+
+// ─── Exclamation mark ─────────────────────────────────────────────────────────
+function drawExclamation() {
+  if (excTimer <= 0) return;
+  const alpha = Math.min(1, excTimer * 1.5);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle   = '#ffe066';
+  ctx.font        = `bold ${Math.round(R * 0.75)}px sans-serif`;
+  ctx.textAlign   = 'center';
+  ctx.shadowBlur  = 14;
+  ctx.shadowColor = '#ffaa00';
+  ctx.fillText('!', cx + R * 0.95, cy - R * 1.05);
+  ctx.restore();
+}
+
+// ─── Color palette ────────────────────────────────────────────────────────────
+const PALETTE = {
+  [STATE.WANDER]:  { body: '#7c6bde', glow: '#4b3da8' },
+  [STATE.NOTICE]:  { body: '#5ec8e0', glow: '#2a7d8e' },
+  [STATE.SCARED]:  { body: '#e06b7c', glow: '#9e2a3d' },
+};
+
+// ─── Webcam motion ────────────────────────────────────────────────────────────
+let webcamReady = false;
+let prevFrame   = null;
+let motionLevel = 0;
+const mW = 40, mH = 30;
+const mCanvas = Object.assign(document.createElement('canvas'), { width: mW, height: mH });
+const mCtx    = mCanvas.getContext('2d');
+
+(async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    document.getElementById('webcam').srcObject = stream;
+    webcamReady = true;
+  } catch { /* no camera, that's fine */ }
+})();
+
+let motionTick = 0;
+function sampleMotion(dt) {
+  if (!webcamReady) return;
+  motionTick += dt;
+  if (motionTick < 0.1) return;
+  motionTick = 0;
+  const vid = document.getElementById('webcam');
+  if (vid.readyState < 2) return;
+  mCtx.drawImage(vid, 0, 0, mW, mH);
+  const curr = mCtx.getImageData(0, 0, mW, mH).data;
+  if (prevFrame) {
+    let diff = 0;
+    for (let i = 0; i < curr.length; i += 4)
+      diff += Math.abs(curr[i] - prevFrame[i]) + Math.abs(curr[i+1] - prevFrame[i+1]) + Math.abs(curr[i+2] - prevFrame[i+2]);
+    motionLevel = diff / (mW * mH * 3);
+  }
+  prevFrame = new Uint8Array(curr);
+
+  // Big sudden motion → startle (scared state)
+  if (motionLevel > 22 && state === STATE.WANDER) {
+    go(STATE.SCARED);
+    excTimer = 1.2;
+    sqXt = 1.4; sqYt = 0.7;
+  }
+}
+
+// ─── Main loop ────────────────────────────────────────────────────────────────
+let last = performance.now();
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  const t = now / 1000;
+
+  sampleMotion(dt);
+  updateGaze(dt);
+  updateWanderTarget(dt);
+  updateState(dt);
+  updateBlink(dt);
+  updateZzz(dt);
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  const pal = PALETTE[state] || PALETTE[STATE.WANDER];
+  drawBlob(getBlobPts(t), pal.body, pal.glow);
+  drawEyes();
+  drawZzz();
+  drawExclamation();
+}
+
+requestAnimationFrame(tick);
+
+// ─── Click-through: transparent areas pass clicks to windows underneath ───────
+let wasOverCreature = false;
+
+document.addEventListener('mousemove', e => {
+  if (!window.desktopApp) return; // browser mode — skip
+  const over = Math.hypot(e.clientX - cx, e.clientY - cy) < 48;
+  if (over !== wasOverCreature) {
+    wasOverCreature = over;
+    window.desktopApp.setIgnoreMouse(!over);
+  }
+});
+
+// Right-click creature to quit
+document.addEventListener('contextmenu', e => {
+  if (window.desktopApp && Math.hypot(e.clientX - cx, e.clientY - cy) < 48) {
+    e.preventDefault();
+    window.desktopApp.quit();
+  }
+});
+</script>
+</body>
+</html>
